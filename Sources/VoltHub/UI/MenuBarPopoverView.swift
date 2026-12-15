@@ -133,9 +133,16 @@ struct MenuBarPopoverView: View {
                                     .foregroundStyle(VHStyle.tempColor(t))
                             }
                             if let pct = dev.percent {
-                                Text("\(pct)%")
-                                    .font(.caption.monospacedDigit().weight(.semibold))
-                                    .foregroundStyle(dev.isCharging ? .green : .primary)
+                                HStack(spacing: 2) {
+                                    if dev.isCharging && dev.batteryWatts == nil {
+                                        Image(systemName: "bolt.fill")
+                                            .font(.system(size: 9))
+                                            .foregroundStyle(.green)
+                                    }
+                                    Text("\(pct)%")
+                                        .font(.caption.monospacedDigit().weight(.semibold))
+                                        .foregroundStyle(dev.isCharging ? .green : .primary)
+                                }
                             }
                         }
                         .padding(.vertical, 2)

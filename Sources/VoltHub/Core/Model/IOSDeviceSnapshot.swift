@@ -3,12 +3,14 @@ import Foundation
 enum IOSConnectionTransport: String, Codable, Hashable, Sendable {
     case usb = "USB 有线"
     case wifi = "Wi-Fi 无线"
+    case companion = "无线桥接"
     case unknown = "已连接"
 
     var symbol: String {
         switch self {
         case .usb: return "cable.connector"
         case .wifi: return "wifi"
+        case .companion: return "applewatch.radiowaves.left.and.right"
         case .unknown: return "iphone"
         }
     }
@@ -91,7 +93,43 @@ struct IOSDeviceSnapshot: Identifiable, Equatable, Hashable, Sendable {
     let activePDProfileIndex: Int?
     let adapterProfiles: [PDProfile]
 
+    // Hardware & firmware metadata from lockdown root domain
+    var buildVersion: String? = nil
+    var serialNumber: String? = nil
+    var modelNumber: String? = nil
+    var hardwareModel: String? = nil
+    var hardwarePlatform: String? = nil
+    var firmwareVersion: String? = nil
+    var bluetoothAddress: String? = nil
+    var wifiAddress: String? = nil
+
     var id: String { udid }
+
+    var chipDisplayName: String? {
+        let pt = productType.lowercased()
+        if pt.hasPrefix("watch7,12") || pt.hasPrefix("watch7,13") || pt.hasPrefix("watch7,14") || pt.hasPrefix("watch7,15") || pt.hasPrefix("watch7,16") {
+            return "Apple S11 SiP"
+        }
+        if pt.hasPrefix("watch7,8") || pt.hasPrefix("watch7,9") || pt.hasPrefix("watch7,10") || pt.hasPrefix("watch7,11") {
+            return "Apple S10 SiP"
+        }
+        if pt.hasPrefix("watch7,") {
+            return "Apple S9 SiP"
+        }
+        if pt.hasPrefix("watch6,14") || pt.hasPrefix("watch6,15") || pt.hasPrefix("watch6,16") || pt.hasPrefix("watch6,17") || pt.hasPrefix("watch6,18") {
+            return "Apple S8 SiP"
+        }
+        if pt.hasPrefix("watch6,6") || pt.hasPrefix("watch6,7") || pt.hasPrefix("watch6,8") || pt.hasPrefix("watch6,9") {
+            return "Apple S7 SiP"
+        }
+        if pt.hasPrefix("watch6,") {
+            return "Apple S6 SiP"
+        }
+        if let hp = hardwarePlatform, !hp.isEmpty {
+            return hp
+        }
+        return nil
+    }
 
     var isWatch: Bool {
         deviceClass.lowercased().contains("watch") || productType.lowercased().hasPrefix("watch")

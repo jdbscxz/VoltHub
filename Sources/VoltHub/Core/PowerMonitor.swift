@@ -13,12 +13,24 @@ struct LiveSample: Identifiable, Hashable, Sendable {
 }
 
 enum MenuBarDisplayMode: String, CaseIterable, Identifiable {
+    case deviceBatteries = "全设备电量"
+    case wattsAndDevices = "功耗 + 设备电量"
     case wattsAndTemp = "功耗 + 温度"
     case percentAndWatts = "电量 + 功耗"
     case wattsOnly = "仅显示功耗"
     case iconOnly = "仅显示图标"
 
     var id: String { rawValue }
+
+    var showsDeviceBatteries: Bool {
+        self == .deviceBatteries || self == .wattsAndDevices
+    }
+}
+
+struct MenuBarBadgeItem: Equatable {
+    let symbol: String
+    let text: String
+    let isCharging: Bool
 }
 
 @MainActor
@@ -62,6 +74,34 @@ final class PowerMonitor {
         }
     }
 
+    var menuBarShowMac: Bool {
+        didSet {
+            UserDefaults.standard.set(menuBarShowMac, forKey: "vh.menuBarShowMac")
+            onMenuBarChange?()
+        }
+    }
+
+    var menuBarShowIOS: Bool {
+        didSet {
+            UserDefaults.standard.set(menuBarShowIOS, forKey: "vh.menuBarShowIOS")
+            onMenuBarChange?()
+        }
+    }
+
+    var menuBarShowWatch: Bool {
+        didSet {
+            UserDefaults.standard.set(menuBarShowWatch, forKey: "vh.menuBarShowWatch")
+            onMenuBarChange?()
+        }
+    }
+
+    var menuBarShowAccessories: Bool {
+        didSet {
+            UserDefaults.standard.set(menuBarShowAccessories, forKey: "vh.menuBarShowAccessories")
+            onMenuBarChange?()
+        }
+    }
+
     var refreshInterval: Double {
         didSet { UserDefaults.standard.set(refreshInterval, forKey: "vh.refreshInterval") }
     }
@@ -100,8 +140,18 @@ final class PowerMonitor {
 
     init() {
         let d = UserDefaults.standard
-        menuBarMode = (d.string(forKey: "vh.menuBarMode") ?? d.string(forKey: "mw" + ".menuBarMode"))
-            .flatMap(MenuBarDisplayMode.init(rawValue:)) ?? .wattsAndTemp
+        if !d.bool(forKey: "vh.menuBarDefaultedToDevices_v1") {
+            d.set(true, forKey: "vh.menuBarDefaultedToDevices_v1")
+            d.set(MenuBarDisplayMode.deviceBatteries.rawValue, forKey: "vh.menuBarMode")
+            menuBarMode = .deviceBatteries
+        } else {
+            menuBarMode = (d.string(forKey: "vh.menuBarMode") ?? d.string(forKey: "mw" + ".menuBarMode"))
+                .flatMap(MenuBarDisplayMode.init(rawValue:)) ?? .deviceBatteries
+        }
+        menuBarShowMac = d.object(forKey: "vh.menuBarShowMac") as? Bool ?? true
+        menuBarShowIOS = d.object(forKey: "vh.menuBarShowIOS") as? Bool ?? true
+        menuBarShowWatch = d.object(forKey: "vh.menuBarShowWatch") as? Bool ?? true
+        menuBarShowAccessories = d.object(forKey: "vh.menuBarShowAccessories") as? Bool ?? true
         let savedInterval = d.double(forKey: "vh.refreshInterval")
         let legacyInterval = d.double(forKey: "mw" + ".refreshInterval")
         let interval = savedInterval > 0 ? savedInterval : legacyInterval
@@ -351,6 +401,7 @@ final class PowerMonitor {
                 popoverAccessories = filteredAccessories
             }
         }
+        onMenuBarChange?()
         if computeDashboardActive() || tick <= 1 {
             if iosDevices != polled {
                 iosDevices = polled
@@ -491,6 +542,8 @@ final class PowerMonitor {
         }()
 
         switch menuBarMode {
+        case .deviceBatteries, .wattsAndDevices:
+            return ""
         case .wattsAndTemp:
             return tStr.isEmpty ? wStr : "\(wStr) · \(tStr)"
         case .percentAndWatts:
@@ -500,6 +553,67 @@ final class PowerMonitor {
         case .iconOnly:
             return ""
         }
+    }
+
+    var menuBarBadges: [MenuBarBadgeItem] {
+        guard menuBarMode.showsDeviceBatteries else { return [] }
+        var items: [MenuBarBadgeItem] = []
+
+        if menuBarMode == .wattsAndDevices {
+            let fig = "\u{2007}"
+            let wText: String = {
+                guard let h = latestSnapshot.headline else { return "\(fig)—W" }
+                let w = max(h.watts, 0)
+                let formatted = String(format: "%.1fW", w)
+                return w < 10.0 ? "\(fig)\(formatted)" : formatted
+            }()
+            items.append(MenuBarBadgeItem(
+                symbol: menuBarSymbol,
+                text: wText,
+                isCharging: false
+            ))
+        }
+
+        if menuBarShowMac, let macPct = latestSnapshot.percent {
+            items.append(MenuBarBadgeItem(
+                symbol: "laptopcomputer",
+                text: "\(macPct)%",
+                isCharging: latestSnapshot.isCharging
+            ))
+        }
+
+        let sortedIOS = latestIOSDevices.sorted { lhs, rhs in
+            if lhs.isWatch != rhs.isWatch {
+                return !lhs.isWatch
+            }
+            return lhs.udid < rhs.udid
+        }
+        for dev in sortedIOS where dev.pairingState == .ready {
+            guard let pct = dev.percent else { continue }
+            if dev.isWatch {
+                guard menuBarShowWatch else { continue }
+            } else {
+                guard menuBarShowIOS else { continue }
+            }
+            items.append(MenuBarBadgeItem(
+                symbol: dev.symbol,
+                text: "\(pct)%",
+                isCharging: dev.isCharging
+            ))
+        }
+
+        if menuBarShowAccessories {
+            for acc in latestAccessories where acc.category != .appleWatchBLE {
+                guard let pct = acc.primaryPercent else { continue }
+                items.append(MenuBarBadgeItem(
+                    symbol: acc.symbol,
+                    text: "\(pct)%",
+                    isCharging: acc.isChargingMain == true
+                ))
+            }
+        }
+
+        return items
     }
 
     var menuBarSymbol: String {

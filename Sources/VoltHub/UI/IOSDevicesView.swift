@@ -425,9 +425,208 @@ struct IOSDevicesView: View {
 
     @ViewBuilder
     private func connectedDeviceDashboard(_ dev: IOSDeviceSnapshot) -> some View {
+        let samples = monitor.iosLiveByUDID[dev.udid] ?? []
+        if dev.isWatch && !dev.diagnosticsAvailable {
+            connectedWatchDashboard(dev, samples: samples)
+        } else {
+            connectedFullDiagnosticsDashboard(dev, samples: samples)
+        }
+    }
+
+    @ViewBuilder
+    private func connectedWatchDashboard(_ dev: IOSDeviceSnapshot, samples: [IOSLiveSample]) -> some View {
+        let pct = dev.percent ?? 0
+        let ringTint = dev.isCharging ? .green : batteryTint(pct)
+        let rateInfo = watchPercentRateSummary(samples: samples, isCharging: dev.isCharging, currentPercent: dev.percent)
+
+        InstrumentPanel("\(dev.name) · 实时电量与无线充电遥测", icon: dev.symbol) {
+            HStack(spacing: 6) {
+                Label(dev.transport.rawValue, systemImage: dev.transport.symbol)
+                Text("·")
+                Text("\(dev.modelDisplayName) (\(dev.osLabel) \(dev.iosVersion))")
+            }
+        } content: {
+            HStack(alignment: .center, spacing: 24) {
+                WatchBatteryRingView(
+                    percent: dev.percent,
+                    tint: ringTint,
+                    badgeText: dev.chargeBadgeText,
+                    isCharging: dev.isCharging
+                )
+
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                    MetricTile(
+                        caption: "当前手表电量",
+                        value: dev.percent.map { "\($0)" } ?? "—",
+                        unit: dev.percent != nil ? "%" : "",
+                        accent: ringTint,
+                        footnote: dev.fullyCharged ? "电芯已充满截止" : "GasGauge 实时电芯计"
+                    )
+                    MetricTile(
+                        caption: "磁吸供电状态",
+                        value: dev.externalConnected ? (dev.isCharging ? "磁吸快充" : "已接电源") : "腕上续航",
+                        unit: "",
+                        accent: dev.externalConnected ? .green : .blue,
+                        footnote: dev.externalConnected ? "无线感应充电座已吸附" : "内置锂电池独立供电"
+                    )
+                    MetricTile(
+                        caption: dev.isCharging ? "充电速率估算" : "续航变化趋势",
+                        value: rateInfo.value,
+                        unit: rateInfo.unit,
+                        accent: dev.isCharging ? .mint : .primary,
+                        footnote: rateInfo.footnote
+                    )
+                    MetricTile(
+                        caption: "芯片与系统平台",
+                        value: dev.chipDisplayName?.replacingOccurrences(of: "Apple ", with: "") ?? dev.productType,
+                        unit: "",
+                        accent: .indigo,
+                        footnote: dev.buildVersion.map { "\(dev.osLabel) \(dev.iosVersion) (\($0))" } ?? "\(dev.osLabel) \(dev.iosVersion)"
+                    )
+                }
+            }
+        }
+
+        WatchBatteryChartPanel(
+            deviceName: dev.name,
+            samples: samples,
+            isCharging: dev.isCharging
+        )
+
+        HStack(alignment: .top, spacing: 16) {
+            InstrumentPanel("电池与磁吸供电状态", icon: "battery.100percent", fillsHeight: true) {
+                Text(dev.externalConnected ? "无线供电中" : "电池供电")
+                    .foregroundStyle(dev.externalConnected ? .green : .secondary)
+            } content: {
+                VStack(spacing: 6) {
+                    if let p = dev.percent {
+                        BarRow(
+                            title: "当前电量",
+                            subtitle: dev.isCharging ? "磁吸充电中" : (dev.fullyCharged ? "已充满" : "放电中"),
+                            valueText: "\(p)%",
+                            fraction: Double(p) / 100.0,
+                            color: ringTint
+                        )
+                        Divider().padding(.vertical, 2)
+                    }
+                    DetailRow(
+                        label: "供电方式",
+                        value: dev.externalConnected ? "Apple Watch 磁吸无线充电" : "内置锂离子电池供电",
+                        mono: false
+                    )
+                    DetailRow(
+                        label: "磁吸充电座感应",
+                        value: dev.externalConnected ? "已吸附连接" : "未连接",
+                        mono: false
+                    )
+                    DetailRow(
+                        label: "充电电流状态",
+                        value: dev.isCharging ? "正在充入电芯" : (dev.fullyCharged ? "已满充保护截止" : "未在充电"),
+                        mono: false
+                    )
+                    DetailRow(
+                        label: "预计充满时间",
+                        value: rateInfo.etaText,
+                        mono: false
+                    )
+                    DetailRow(
+                        label: "无线连接通道",
+                        value: "\(dev.transport.rawValue)（加密 Lockdown 同步）",
+                        mono: false
+                    )
+
+                    Text("注：watchOS 系统未开放 diagnostics_relay 底层电芯毫伏与温度寄存器，当前通过无线加密通道实时同步电量百分比与磁吸充电状态。")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 4)
+                }
+            }
+
+            InstrumentPanel("手表硬件与固件规格", icon: "applewatch", fillsHeight: true) {
+                Text(dev.productType)
+                    .monospaced()
+            } content: {
+                VStack(spacing: 6) {
+                    DetailRow(label: "识别机型", value: dev.modelDisplayName, mono: false)
+                    if let mn = dev.modelNumber {
+                        DetailRow(label: "销售型号", value: mn)
+                    }
+                    if let chip = dev.chipDisplayName {
+                        let hwSuffix = dev.hardwareModel.map { " (\($0))" } ?? ""
+                        DetailRow(label: "处理器平台", value: "\(chip)\(hwSuffix)", mono: false)
+                    }
+                    DetailRow(
+                        label: "系统版本",
+                        value: dev.buildVersion.map { "\(dev.osLabel) \(dev.iosVersion) (\($0))" } ?? "\(dev.osLabel) \(dev.iosVersion)"
+                    )
+                    if let fw = dev.firmwareVersion {
+                        DetailRow(label: "引导固件版本", value: fw)
+                    }
+                    if let sn = dev.serialNumber {
+                        DetailRow(label: "设备序列号", value: sn)
+                    }
+                    if let bt = dev.bluetoothAddress {
+                        DetailRow(label: "蓝牙硬件地址", value: bt)
+                    }
+                    if let wifi = dev.wifiAddress {
+                        DetailRow(label: "Wi-Fi 硬件地址", value: wifi)
+                    }
+                }
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func watchPercentRateSummary(
+        samples: [IOSLiveSample],
+        isCharging: Bool,
+        currentPercent: Int?
+    ) -> (value: String, unit: String, footnote: String, etaText: String) {
+        let valid = samples.compactMap { s -> (Date, Int)? in
+            guard let p = s.percent else { return nil }
+            return (s.date, p)
+        }
+        guard valid.count >= 2,
+              let first = valid.first,
+              let last = valid.last else {
+            return ("采集中", "", "正在建立电量变化基线", isCharging ? "正在根据电量增速估算…" : "未在充电")
+        }
+        let dt = last.0.timeIntervalSince(first.0)
+        let dp = last.1 - first.1
+        if dt >= 20, dp != 0 {
+            let perHour = Double(dp) / (dt / 3600.0)
+            let clamped = min(max(perHour, -150.0), 180.0)
+            var eta = isCharging ? "正在持续计算…" : "未在充电"
+            if isCharging, clamped > 1.0, let cur = currentPercent, cur < 100 {
+                let mins = Int(((Double(100 - cur) / clamped) * 60.0).rounded())
+                if mins > 0 && mins < 360 {
+                    eta = mins >= 60 ? "约 \(mins / 60) 小时 \(mins % 60) 分钟" : "约 \(mins) 分钟"
+                }
+            } else if currentPercent == 100 {
+                eta = "已达 100%"
+            }
+            return (
+                String(format: "%+.1f", clamped),
+                "%/h",
+                "基于最近 \(Int(dt / 60) + 1) 分钟曲线推算",
+                eta
+            )
+        }
+        let steadyEta = (currentPercent == 100) ? "已达 100%" : (isCharging ? "等待跳变点推算（每 1% 更新）" : "未在充电")
+        return (
+            isCharging ? "充电保持" : "平稳待机",
+            "",
+            "已连续追踪 \(valid.count) 个采样点",
+            steadyEta
+        )
+    }
+
+    @ViewBuilder
+    private func connectedFullDiagnosticsDashboard(_ dev: IOSDeviceSnapshot, samples: [IOSLiveSample]) -> some View {
         let headline = dev.headline
         let accent = VHStyle.powerColor(charging: dev.externalConnected, watts: headline?.watts ?? 0)
-        let samples = monitor.iosLiveByUDID[dev.udid] ?? []
 
         // Hero Dial + 4 Key Metrics
         InstrumentPanel("\(dev.name) · 实时充放电遥测", icon: dev.symbol) {
@@ -927,8 +1126,8 @@ struct IOSDevicesView: View {
                     )
                     watchStepRow(
                         index: "2",
-                        title: "在手表上开启开发者模式并点击「信任」",
-                        detail: "打开手表「设置 → 隐私与安全性 → 开发者模式」，随后打开 Mac 上的 Xcode「Window → Devices and Simulators」，在手表表盘弹出的提示中点击「信任」。"
+                        title: "在 Xcode 中配对并开启手表开发者模式",
+                        detail: "打开 Xcode（⇧⌘2 设备窗口），点击左上角「+ → Pair Nearby Device」（或在右侧 Info 中选择配对手表），即可唤醒手表「设置 → 隐私与安全性」底部的「开发者模式」，开启并重启确认一次即可。"
                     )
                     watchStepRow(
                         index: "3",
@@ -999,6 +1198,264 @@ struct IOSDevicesView: View {
         if percent <= 20 { return .red }
         if percent <= 40 { return .orange }
         return .green
+    }
+}
+
+private struct WatchBatteryRingView: View {
+    let percent: Int?
+    let tint: Color
+    let badgeText: String
+    let isCharging: Bool
+
+    var body: some View {
+        let fraction = min(max(Double(percent ?? 0) / 100.0, 0), 1)
+
+        VStack(spacing: 10) {
+            ZStack {
+                Circle()
+                    .stroke(Color.primary.opacity(0.08), lineWidth: 13)
+                    .frame(width: 158, height: 158)
+
+                Circle()
+                    .trim(from: 0, to: fraction)
+                    .stroke(tint.gradient, style: StrokeStyle(lineWidth: 13, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .frame(width: 158, height: 158)
+
+                VStack(spacing: 4) {
+                    HStack(spacing: 4) {
+                        if isCharging {
+                            Image(systemName: "bolt.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.green)
+                        }
+                        Text(badgeText)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(isCharging ? .green : .secondary)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2.5)
+                    .background((isCharging ? Color.green : Color.primary).opacity(0.10), in: Capsule())
+
+                    HStack(alignment: .firstTextBaseline, spacing: 2) {
+                        Text(percent.map { "\($0)" } ?? "—")
+                            .font(.system(size: 38, weight: .bold, design: .rounded).monospacedDigit())
+                            .foregroundStyle(.primary)
+                        if percent != nil {
+                            Text("%")
+                                .font(.system(size: 16, weight: .semibold, design: .rounded))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Text("手表实时电量")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .frame(width: 184)
+        .padding(.vertical, 6)
+    }
+}
+
+/// Zero-twitch real-time battery percentage chart for paired Apple Watch.
+private struct WatchBatteryChartPanel: View {
+    let deviceName: String
+    let samples: [IOSLiveSample]
+    let isCharging: Bool
+
+    @State private var hover = ChartHoverModel()
+
+    var body: some View {
+        let validSamples = samples.filter { $0.percent != nil }
+        let tint: Color = isCharging ? .green : .blue
+
+        InstrumentPanel("\(deviceName) 实时电量趋势曲线", icon: "chart.xyaxis.line") {
+            WatchHoverHeader(hover: hover, samples: validSamples, isCharging: isCharging)
+        } content: {
+            if validSamples.count < 2 {
+                Text("正在采集 \(deviceName) 的实时电量曲线（每约 6 秒无线同步一次）…")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 150)
+            } else {
+                let firstDate = validSamples.first!.date
+                let lastDate = max(validSamples.last!.date, firstDate.addingTimeInterval(1))
+
+                WatchStaticPercentChart(
+                    samples: validSamples,
+                    firstDate: firstDate,
+                    lastDate: lastDate,
+                    tint: tint
+                )
+                .equatable()
+                .chartOverlay { proxy in
+                    GeometryReader { geo in
+                        let plotRect = proxy.plotFrame.map { geo[$0] } ?? .zero
+
+                        ZStack {
+                            WatchCrosshairCanvas(
+                                hover: hover,
+                                samples: validSamples,
+                                tint: tint,
+                                proxy: proxy,
+                                plotRect: plotRect
+                            )
+                            .allowsHitTesting(false)
+
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .onContinuousHover { phase in
+                                    switch phase {
+                                    case .active(let loc):
+                                        guard plotRect.width > 1 else { return }
+                                        let clamped = min(max((loc.x - plotRect.minX) / plotRect.width, 0), 1)
+                                        let quantized = (clamped * 500).rounded() / 500
+                                        if hover.fraction != quantized {
+                                            hover.fraction = quantized
+                                        }
+                                    case .ended:
+                                        if hover.fraction != nil {
+                                            hover.fraction = nil
+                                        }
+                                    }
+                                }
+                        }
+                    }
+                }
+                .frame(height: 155)
+            }
+        }
+    }
+}
+
+private struct WatchHoverHeader: View {
+    let hover: ChartHoverModel
+    let samples: [IOSLiveSample]
+    let isCharging: Bool
+
+    private var hoveredSample: IOSLiveSample? {
+        guard let frac = hover.fraction, samples.count >= 2,
+              let first = samples.first?.date, let last = samples.last?.date else { return nil }
+        let target = first.addingTimeInterval(last.timeIntervalSince(first) * frac)
+        return samples.min { abs($0.date.timeIntervalSince(target)) < abs($1.date.timeIntervalSince(target)) }
+    }
+
+    var body: some View {
+        ZStack(alignment: .trailing) {
+            if let h = hoveredSample, let pct = h.percent {
+                HStack(spacing: 8) {
+                    Text(h.date.formatted(date: .omitted, time: .standard))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                    Text("电量 \(pct)%")
+                        .monospacedDigit()
+                        .foregroundStyle(isCharging ? .green : .blue)
+                }
+                .font(.caption)
+                .padding(.horizontal, 10)
+                .frame(height: 22)
+                .background(Color.primary.opacity(0.06), in: Capsule())
+            } else {
+                Text("悬停查看精确数值 · \(samples.count) 点")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(height: 22)
+            }
+        }
+        .frame(height: 22)
+    }
+}
+
+private struct WatchCrosshairCanvas: View {
+    let hover: ChartHoverModel
+    let samples: [IOSLiveSample]
+    let tint: Color
+    let proxy: ChartProxy
+    let plotRect: CGRect
+
+    var body: some View {
+        let resolved: (x: CGFloat, y: CGFloat)? = {
+            guard let frac = hover.fraction, samples.count >= 2, plotRect.width > 1,
+                  let first = samples.first?.date, let last = samples.last?.date else { return nil }
+            let target = first.addingTimeInterval(last.timeIntervalSince(first) * frac)
+            guard let h = samples.min(by: { abs($0.date.timeIntervalSince(target)) < abs($1.date.timeIntervalSince(target)) }),
+                  let pct = h.percent,
+                  let px = proxy.position(forX: h.date),
+                  let py = proxy.position(forY: Double(pct)) else { return nil }
+            let x = min(max(plotRect.minX + px, plotRect.minX), plotRect.maxX)
+            return (x, plotRect.minY + py)
+        }()
+        let rect = plotRect
+        let bg = Color(nsColor: .controlBackgroundColor)
+
+        Canvas { ctx, _ in
+            guard let resolved else { return }
+            var rule = Path()
+            rule.move(to: CGPoint(x: resolved.x, y: rect.minY))
+            rule.addLine(to: CGPoint(x: resolved.x, y: rect.maxY))
+            ctx.stroke(
+                rule,
+                with: .color(Color.primary.opacity(0.28)),
+                style: StrokeStyle(lineWidth: 1, dash: [3, 3])
+            )
+            let r: CGFloat = 3.8
+            let halo = CGRect(x: resolved.x - r - 1.5, y: resolved.y - r - 1.5, width: (r + 1.5) * 2, height: (r + 1.5) * 2)
+            ctx.fill(Path(ellipseIn: halo), with: .color(bg))
+            let dot = CGRect(x: resolved.x - r, y: resolved.y - r, width: r * 2, height: r * 2)
+            ctx.fill(Path(ellipseIn: dot), with: .color(tint))
+        }
+    }
+}
+
+private struct WatchStaticPercentChart: View, Equatable {
+    let samples: [IOSLiveSample]
+    let firstDate: Date
+    let lastDate: Date
+    let tint: Color
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.samples == rhs.samples && lhs.tint == rhs.tint
+    }
+
+    var body: some View {
+        Chart {
+            ForEach(samples) { pt in
+                if let pct = pt.percent {
+                    let val = Double(pct)
+                    AreaMark(
+                        x: .value("时间", pt.date),
+                        yStart: .value("基线", 0.0),
+                        yEnd: .value("电量", val)
+                    )
+                    .foregroundStyle(tint.opacity(0.12))
+                    .interpolationMethod(.monotone)
+
+                    LineMark(
+                        x: .value("时间", pt.date),
+                        y: .value("电量", val)
+                    )
+                    .foregroundStyle(tint)
+                    .lineStyle(StrokeStyle(lineWidth: 2.2))
+                    .interpolationMethod(.monotone)
+                }
+            }
+        }
+        .chartXScale(domain: firstDate...lastDate)
+        .chartYScale(domain: 0...100)
+        .chartYAxis {
+            AxisMarks(position: .trailing, values: [0, 25, 50, 75, 100]) { value in
+                AxisGridLine()
+                AxisValueLabel {
+                    if let v = value.as(Double.self) {
+                        Text(String(format: "%.0f%%", v))
+                            .monospacedDigit()
+                    }
+                }
+            }
+        }
+        .transaction { $0.animation = nil }
     }
 }
 

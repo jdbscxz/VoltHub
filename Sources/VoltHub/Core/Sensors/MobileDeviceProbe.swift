@@ -37,7 +37,7 @@ final class MobileDeviceProbe: @unchecked Sendable {
     ) -> Int32
     private typealias ServiceInvalidateFn = @convention(c) (CFTypeRef) -> Int32
 
-    private struct Symbols {
+    private struct Symbols: @unchecked Sendable {
         let subscribeWithOptions: SubscribeWithOptionsFn
         let createDeviceList: CreateDeviceListFn?
         let copyDeviceID: CopyDeviceIDFn
@@ -56,7 +56,7 @@ final class MobileDeviceProbe: @unchecked Sendable {
         let invalidateService: ServiceInvalidateFn
     }
 
-    private struct TrackedHandle {
+    private struct TrackedHandle: @unchecked Sendable {
         let udid: String
         let device: CFTypeRef
         let interfaceType: Int32 // 1 = USB, 2 = Wi-Fi
@@ -69,8 +69,11 @@ final class MobileDeviceProbe: @unchecked Sendable {
     private var trackedHandles: [String: TrackedHandle] = [:]
     private var lastWiFiPollByUDID: [String: Date] = [:]
     private var cachedWiFiSnapshots: [String: IOSDeviceSnapshot] = [:]
+    private var watchPollInFlight: Set<String> = []
+    private var diagnosticsUnsupportedUDIDs: Set<String> = []
     private var subscriptionRef: UnsafeRawPointer?
     private let workerQueue = DispatchQueue(label: "local.volthub.mac.mobiledevice", qos: .utility)
+    private let watchQueue = DispatchQueue(label: "local.volthub.mac.mobiledevice.watch", qos: .utility)
 
     var isAvailable: Bool { syms != nil }
 
@@ -232,6 +235,47 @@ final class MobileDeviceProbe: @unchecked Sendable {
         for udid in chosenByUDID.keys.sorted() {
             guard let handle = chosenByUDID[udid] else { continue }
 
+            // Companion-bridged devices (`interfaceType == 3`, e.g. Apple Watch) communicate
+            // over iPhone's BLE/Wi-Fi tunnel (~1.5s per session). Poll them asynchronously on
+            // `watchQueue` so iPhone USB/Wi-Fi 1–3s wattage telemetry never stalls.
+            if handle.interfaceType == 3 {
+                lock.lock()
+                let lastPoll = lastWiFiPollByUDID[udid]
+                let cached = cachedWiFiSnapshots[udid]
+                let inFlight = watchPollInFlight.contains(udid)
+                let shouldSchedule = !inFlight && (lastPoll == nil || now.timeIntervalSince(lastPoll!) >= 6.0)
+                if shouldSchedule {
+                    watchPollInFlight.insert(udid)
+                }
+                lock.unlock()
+
+                if shouldSchedule {
+                    watchQueue.async { [weak self] in
+                        self?.pollCompanionWatchSync(handle: handle, syms: syms)
+                    }
+                }
+
+                if let cached, now.timeIntervalSince(cached.date) < 120.0 {
+                    results.append(cached)
+                } else if cached == nil {
+                    // First poll: wait briefly (up to 2.5s) if possible so initial launch populates Watch immediately
+                    let deadline = Date.now.addingTimeInterval(2.4)
+                    while Date.now < deadline {
+                        Thread.sleep(forTimeInterval: 0.12)
+                        lock.lock()
+                        let fresh = cachedWiFiSnapshots[udid]
+                        let stillRunning = watchPollInFlight.contains(udid)
+                        lock.unlock()
+                        if let fresh {
+                            results.append(fresh)
+                            break
+                        }
+                        if !stillRunning { break }
+                    }
+                }
+                continue
+            }
+
             // Throttle wireless (Wi-Fi / RemoteXPC) polls to once every 3.0 seconds
             if handle.interfaceType != 1 {
                 lock.lock()
@@ -257,7 +301,7 @@ final class MobileDeviceProbe: @unchecked Sendable {
                 lock.lock()
                 let cached = cachedWiFiSnapshots[udid]
                 lock.unlock()
-                if let cached, now.timeIntervalSince(cached.date) < 15.0 {
+                if let cached, now.timeIntervalSince(cached.date) < 25.0 {
                     results.append(cached)
                 }
             }
@@ -266,9 +310,27 @@ final class MobileDeviceProbe: @unchecked Sendable {
         return results
     }
 
+    private func pollCompanionWatchSync(handle: TrackedHandle, syms: Symbols) {
+        let now = Date.now
+        let snap = readSingleDevice(handle: handle, syms: syms, now: now)
+        lock.lock()
+        watchPollInFlight.remove(handle.udid)
+        if let snap {
+            lastWiFiPollByUDID[handle.udid] = Date.now
+            cachedWiFiSnapshots[handle.udid] = snap
+        }
+        lock.unlock()
+    }
+
     private func readSingleDevice(handle: TrackedHandle, syms: Symbols, now: Date) -> IOSDeviceSnapshot? {
         let dev = handle.device
-        let transport: IOSConnectionTransport = handle.interfaceType == 1 ? .usb : .wifi
+        let transport: IOSConnectionTransport = {
+            switch handle.interfaceType {
+            case 1: return .usb
+            case 3: return .companion
+            default: return .wifi
+            }
+        }()
 
         guard syms.connect(dev) == 0 else { return nil }
         defer { _ = syms.disconnect(dev) }
@@ -285,7 +347,7 @@ final class MobileDeviceProbe: @unchecked Sendable {
         let fallbackProduct = strVal(nil, "ProductType") ?? ""
         let fallbackVersion = strVal(nil, "ProductVersion") ?? ""
 
-        // Surface iPhone, iPad, and Wi-Fi RemoteXPC paired Apple Watch
+        // Surface iPhone, iPad, and Wi-Fi RemoteXPC / Companion paired Apple Watch
         guard fallbackClass == "iPhone" || fallbackClass == "iPad" || fallbackClass == "Watch" else { return nil }
 
         if syms.isPaired(dev) == 0 {
@@ -304,25 +366,29 @@ final class MobileDeviceProbe: @unchecked Sendable {
             }
         }
 
-        let validateRC = syms.validatePairing(dev)
-        if validateRC != 0 {
-            // 0xe800001a = kAMDPasswordProtectedError
-            let state: IOSPairingState = (UInt32(bitPattern: validateRC) == 0xe800001a)
-                ? .passwordProtected
-                : .unpaired
-            return unauthenticatedSnapshot(
-                udid: handle.udid,
-                now: now,
-                name: fallbackName,
-                deviceClass: fallbackClass,
-                productType: fallbackProduct,
-                iosVersion: fallbackVersion,
-                transport: transport,
-                state: state
-            )
+        // Fast path: start session directly without redundant `validatePairing` (saves ~9s on Apple Watch BLE bridge).
+        // Fall back to `validatePairing` only when `startSession` fails.
+        var sessionRC = syms.startSession(dev)
+        if sessionRC != 0 {
+            let validateRC = syms.validatePairing(dev)
+            if validateRC != 0 {
+                // 0xe800001a = kAMDPasswordProtectedError
+                let state: IOSPairingState = (UInt32(bitPattern: validateRC) == 0xe800001a)
+                    ? .passwordProtected
+                    : .unpaired
+                return unauthenticatedSnapshot(
+                    udid: handle.udid,
+                    now: now,
+                    name: fallbackName,
+                    deviceClass: fallbackClass,
+                    productType: fallbackProduct,
+                    iosVersion: fallbackVersion,
+                    transport: transport,
+                    state: state
+                )
+            }
+            sessionRC = syms.startSession(dev)
         }
-
-        let sessionRC = syms.startSession(dev)
         guard sessionRC == 0 else {
             let state: IOSPairingState = (UInt32(bitPattern: sessionRC) == 0xe800001a)
                 ? .passwordProtected
@@ -340,11 +406,33 @@ final class MobileDeviceProbe: @unchecked Sendable {
         }
         defer { _ = syms.stopSession(dev) }
 
-        let name = strVal(nil, "DeviceName") ?? fallbackName
-        let deviceClass = strVal(nil, "DeviceClass") ?? fallbackClass
-        let productType = strVal(nil, "ProductType") ?? fallbackProduct
-        let marketingName = strVal(nil, "MarketingName")
-        let iosVersion = strVal(nil, "ProductVersion") ?? fallbackVersion
+        let rootDict = syms.copyValue(dev, nil, nil)?.takeRetainedValue() as? [String: Any]
+        func rootStr(_ key: String) -> String? {
+            if let s = (rootDict?[key] as? String)?.replacingOccurrences(of: "\u{00A0}", with: " "), !s.isEmpty {
+                return s
+            }
+            return strVal(nil, key)
+        }
+
+        let name = rootStr("DeviceName") ?? fallbackName
+        let deviceClass = rootStr("DeviceClass") ?? fallbackClass
+        let productType = rootStr("ProductType") ?? fallbackProduct
+        let marketingName = rootStr("MarketingName")
+        let iosVersion = rootStr("ProductVersion") ?? fallbackVersion
+        let buildVersion = rootStr("BuildVersion")
+        let serialNumber = rootStr("SerialNumber")
+        let modelBase = rootStr("ModelNumber")
+        let regionInfo = rootStr("RegionInfo")
+        let modelNumber: String? = {
+            if let m = modelBase, let r = regionInfo { return "\(m)\(r)" }
+            return modelBase
+        }()
+        let hardwareModel = rootStr("HardwareModel")
+        let hardwarePlatform = rootStr("HardwarePlatform")
+        let firmwareVersion = rootStr("FirmwareVersion")
+        let bluetoothAddress = rootStr("BluetoothAddress")?.uppercased()
+        let wifiAddress = rootStr("WiFiAddress")?.uppercased()
+
         let modelDisplay = IOSDeviceSnapshot.friendlyModelName(
             productType: productType,
             marketingName: marketingName,
@@ -356,10 +444,13 @@ final class MobileDeviceProbe: @unchecked Sendable {
             .takeRetainedValue() as? [String: Any]
 
         // 2. Deep IORegistry via `com.apple.mobile.diagnostics_relay`
-        // Queries BOTH `IOPMPowerSource` (power telemetry + USB-PD adapter) AND
-        // `AppleSmartBatteryPack` (live cell Temperature, VirtualTemperature, LifetimeData, internal resistance)
-        // over a single diagnostics_relay connection!
-        let diagResult = queryDiagnosticsBatteryRegistries(dev: dev, syms: syms)
+        // Skip once proven unsupported (e.g. retail watchOS returns 0xe800005d) to avoid wasting bridge airtime.
+        lock.lock()
+        let skipDiag = diagnosticsUnsupportedUDIDs.contains(handle.udid)
+        lock.unlock()
+        let diagResult = skipDiag
+            ? (powerSource: nil, batteryPack: nil)
+            : queryDiagnosticsBatteryRegistries(udid: handle.udid, dev: dev, syms: syms)
         let ioReg = diagResult.powerSource
         let packReg = diagResult.batteryPack
         let diagAvailable = (ioReg != nil || packReg != nil)
@@ -568,11 +659,20 @@ final class MobileDeviceProbe: @unchecked Sendable {
             adapterNegotiatedVolts: negV,
             adapterNegotiatedAmps: negA,
             activePDProfileIndex: activePDIdx,
-            adapterProfiles: profiles
+            adapterProfiles: profiles,
+            buildVersion: buildVersion,
+            serialNumber: serialNumber,
+            modelNumber: modelNumber,
+            hardwareModel: hardwareModel,
+            hardwarePlatform: hardwarePlatform,
+            firmwareVersion: firmwareVersion,
+            bluetoothAddress: bluetoothAddress,
+            wifiAddress: wifiAddress
         )
     }
 
     private func queryDiagnosticsBatteryRegistries(
+        udid: String,
         dev: CFTypeRef,
         syms: Symbols
     ) -> (powerSource: [String: Any]?, batteryPack: [String: Any]?) {
@@ -583,6 +683,13 @@ final class MobileDeviceProbe: @unchecked Sendable {
             nil,
             &connUnmanaged
         )
+        if UInt32(bitPattern: rc) == 0xe800005d {
+            // Service absent on retail watchOS
+            lock.lock()
+            diagnosticsUnsupportedUDIDs.insert(udid)
+            lock.unlock()
+            return (nil, nil)
+        }
         guard rc == 0, let conn = connUnmanaged?.takeRetainedValue() else { return (nil, nil) }
         defer {
             let bye: [String: Any] = ["Request": "Goodbye"]

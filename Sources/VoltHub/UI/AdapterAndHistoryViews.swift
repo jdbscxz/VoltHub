@@ -674,6 +674,13 @@ struct SettingsView: View {
                     }
                 }
 
+                if m.menuBarMode.showsDeviceBatteries {
+                    Toggle("在菜单栏显示 Mac 电量", isOn: $m.menuBarShowMac)
+                    Toggle("在菜单栏显示 iPhone / iPad 电量", isOn: $m.menuBarShowIOS)
+                    Toggle("在菜单栏显示 Apple Watch 电量", isOn: $m.menuBarShowWatch)
+                    Toggle("在菜单栏显示 AirPods 与蓝牙配件电量", isOn: $m.menuBarShowAccessories)
+                }
+
                 Picker("传感器刷新频率", selection: $m.refreshInterval) {
                     Text("每 1 秒").tag(1.0)
                     Text("每 2 秒").tag(2.0)
@@ -688,6 +695,6 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 460, height: 280)
+        .frame(width: 460, height: 390)
     }
 }
